@@ -98,6 +98,31 @@ API-ключ передаётся только через env (`--api-key-env`, 
 производные атомы и связи; сырьё не трогает; затухание влияет на ранжирование,
 но не на существование; удаление — отдельное явное действие пользователя.
 
+## Аудио
+
+Роли разделены: **TTS** — Астра говорит, **STT** — слушает, **VAD** режет речь,
+**speaker embedding** отвечает «кто это сказал».
+
+Локальный стек (провайдеры за трейтами в `voice.rs` / `providers.rs`):
+
+- STT: whisper.cpp (`whisper-rs`) или sherpa-onnx (Zipformer, Vosk).
+- VAD: Silero VAD (ONNX) или встроенный в sherpa.
+- Speaker ID: WeSpeaker / ECAPA-TDNN эмбеддинги.
+- TTS: Piper, Kokoro, XTTS.
+
+Голосовые векторы живут в отдельной таблице `voices` (subject, model,
+embedding, samples), усредняются при повторной записи и матчатся по косинусу
+с порогом. Это биометрия: она не участвует в recall, не попадает в
+stream-контекст, а сырое аудио по умолчанию не сохраняется.
+
+```bash
+astra-memory --db mem.db voice enroll --subject twitch:ivan \
+    --model wespeaker --embedding '[0.12, -0.4, ...]'
+astra-memory --db mem.db voice identify --model wespeaker \
+    --embedding '[0.11, -0.38, ...]' --threshold 0.75
+astra-memory --db mem.db voice list
+```
+
 ## Дальше
 
 - HTTP API памяти (точки входа для выжимок и выдачи) для плагина Astra.

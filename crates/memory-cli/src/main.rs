@@ -213,6 +213,11 @@ enum Cmd {
         #[arg(long)]
         no_embed: bool,
     },
+    /// Voice identity: enroll and identify speakers.
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCmd,
+    },
     /// List stored atoms.
     Inspect {
         #[arg(long, default_value_t = 20)]
@@ -327,6 +332,43 @@ enum ConfigCmd {
     Get { key: String },
     /// Set one meta-table value.
     Set { key: String, value: String },
+}
+
+#[derive(Subcommand)]
+enum VoiceCmd {
+    /// Enroll (or update) a speaker embedding for a subject.
+    Enroll {
+        #[arg(long)]
+        subject: String,
+        /// Embedding model name the vectors belong to.
+        #[arg(long, default_value = "manual")]
+        model: String,
+        /// JSON array of floats, or a path to a .json file.
+        embedding: String,
+    },
+    /// Identify the closest enrolled speaker.
+    Identify {
+        #[arg(long, default_value = "manual")]
+        model: String,
+        /// JSON array of floats, or a path to a .json file.
+        embedding: String,
+        #[arg(long, default_value_t = memory_core::voice::DEFAULT_THRESHOLD)]
+        threshold: f32,
+    },
+    /// List enrolled voice profiles (no embeddings shown).
+    List {
+        #[arg(long)]
+        subject: Option<String>,
+    },
+}
+
+fn parse_embedding(arg: &str) -> Result<Vec<f32>, Box<dyn std::error::Error>> {
+    let text = if std::path::Path::new(arg).is_file() {
+        std::fs::read_to_string(arg)?
+    } else {
+        arg.to_string()
+    };
+    Ok(serde_json::from_str(&text)?)
 }
 
 fn main() {
@@ -724,6 +766,34 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             store.commit_bulk()?;
             println!("imported: {inserted} new, {reinforced} reinforced, {failed} failed");
         }
+
+        Cmd::Voice { action } => match action {
+            VoiceCmd::Enroll {
+                subject,
+                model,
+                embedding,
+            } => {
+                let emb = parse_embedding(&embedding)?;
+                let id = store.enroll_voice(&subject, &model, &emb)?;
+                println!("voice profile {id} for {subject} ({model}, dim {})", emb.len());
+            }
+            VoiceCmd::Identify {
+                model,
+                embedding,
+                threshold,
+            } => {
+                let emb = parse_embedding(&embedding)?;
+                match store.identify_voice(&model, &emb, threshold)? {
+                    Some(m) => println!("{} (score {:.3})", m.subject, m.score),
+                    None => println!("unknown speaker"),
+                }
+            }
+            VoiceCmd::List { subject } => {
+                for (s, m, n) in store.voice_profiles(subject.as_deref())? {
+                    println!("{s}\t{m}\tsamples={n}");
+                }
+            }
+        },
 
         Cmd::Inspect {
             limit,

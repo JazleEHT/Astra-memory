@@ -18,6 +18,7 @@ pub mod recall;
 pub mod store;
 pub mod timeutil;
 pub mod tokens;
+pub mod voice;
 
 pub use model::*;
 pub use recall::RecallEngine;

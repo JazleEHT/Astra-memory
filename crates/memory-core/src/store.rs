@@ -115,6 +115,20 @@ CREATE TABLE IF NOT EXISTS atom_episodes (
   PRIMARY KEY (atom_id, episode_id)
 );
 
+-- Voice identities (biometric): deliberately outside the atoms table so they
+-- can never be recalled as ordinary memory. Embeddings only, no raw audio.
+CREATE TABLE IF NOT EXISTS voices (
+  id         INTEGER PRIMARY KEY,
+  subject    TEXT NOT NULL,
+  model      TEXT NOT NULL,
+  dim        INTEGER NOT NULL,
+  embedding  BLOB NOT NULL,
+  samples    INTEGER NOT NULL DEFAULT 1,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(subject, model)
+);
+
 CREATE TABLE IF NOT EXISTS recall_log (
   id           INTEGER PRIMARY KEY,
   ts           INTEGER NOT NULL,
@@ -631,6 +645,85 @@ impl Store {
         Ok(())
     }
 
+    /// Enroll a speaker embedding for `subject`, or update it with a running
+    /// average when one already exists. Biometric data: never enters recall.
+    pub fn enroll_voice(&mut self, subject: &str, model: &str, embedding: &[f32]) -> Result<i64> {
+        let now = self.now();
+        let existing: Option<(i64, Vec<u8>, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, embedding, samples FROM voices WHERE subject = ?1 AND model = ?2",
+                params![subject, model],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((id, blob, samples)) = existing {
+            let old = from_blob(&blob);
+            if old.len() != embedding.len() {
+                return Err(StoreError::Invalid(format!(
+                    "embedding dim mismatch: stored {} vs new {}",
+                    old.len(),
+                    embedding.len()
+                )));
+            }
+            let n = samples as f32;
+            let merged: Vec<f32> = old
+                .iter()
+                .zip(embedding.iter())
+                .map(|(a, b)| (a * n + b) / (n + 1.0))
+                .collect();
+            self.conn.execute(
+                "UPDATE voices SET embedding = ?2, samples = samples + 1, updated_at = ?3
+                 WHERE id = ?1",
+                params![id, to_blob(&merged), now],
+            )?;
+            return Ok(id);
+        }
+        self.conn.execute(
+            "INSERT INTO voices(subject, model, dim, embedding, samples, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
+            params![subject, model, embedding.len() as i64, to_blob(embedding), now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Closest enrolled speaker above `threshold`, if any.
+    pub fn identify_voice(
+        &self,
+        model: &str,
+        embedding: &[f32],
+        threshold: f32,
+    ) -> Result<Option<crate::voice::VoiceMatch>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT subject, embedding FROM voices WHERE model = ?1")?;
+        let rows = stmt.query_map(params![model], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut enrolled: Vec<(String, Vec<f32>)> = Vec::new();
+        for row in rows {
+            let (subject, blob) = row?;
+            enrolled.push((subject, from_blob(&blob)));
+        }
+        Ok(crate::voice::best_match(
+            embedding,
+            enrolled.iter().map(|(s, e)| (s.as_str(), e.as_slice())),
+            threshold,
+        ))
+    }
+
+    /// Enrolled voice profiles: subject, model, sample count. No embeddings.
+    pub fn voice_profiles(&self, subject: Option<&str>) -> Result<Vec<(String, String, i64)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT subject, model, samples FROM voices
+             WHERE (?1 IS NULL OR subject = ?1) ORDER BY subject, model",
+        )?;
+        let rows = stmt.query_map(params![subject], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     /// Sum one numeric metadata field across atoms visible to `policy`
     /// (which carries the time window). Powers questions like
     /// "сколько задонатили за прошлую неделю".
@@ -875,6 +968,31 @@ mod tests {
             s.get_atom(b.id).unwrap().unwrap().sensitivity,
             Sensitivity::Secret
         );
+    }
+
+    #[test]
+    fn voice_enrollment_averages_and_identifies() {
+        let mut s = Store::open_in_memory().unwrap();
+        s.enroll_voice("twitch:ivan", "manual", &[1.0, 0.0, 0.0]).unwrap();
+        s.enroll_voice("twitch:maria", "manual", &[0.0, 1.0, 0.0]).unwrap();
+
+        let m = s
+            .identify_voice("manual", &[0.9, 0.1, 0.0], 0.75)
+            .unwrap()
+            .unwrap();
+        assert_eq!(m.subject, "twitch:ivan");
+
+        // second sample updates the running average instead of adding a row
+        s.enroll_voice("twitch:ivan", "manual", &[1.0, 0.0, 0.0]).unwrap();
+        let profiles = s.voice_profiles(Some("twitch:ivan")).unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].2, 2);
+
+        // unknown speaker is rejected
+        assert!(s
+            .identify_voice("manual", &[0.0, 0.0, 1.0], 0.75)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
