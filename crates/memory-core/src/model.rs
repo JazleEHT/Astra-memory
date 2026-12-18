@@ -13,7 +13,7 @@ pub const LEVEL_TOPIC: u8 = 3;
 pub const LEVEL_PROFILE: u8 = 4;
 
 /// How dangerous a memory is to leak.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Sensitivity {
     Normal,

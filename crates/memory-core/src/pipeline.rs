@@ -103,13 +103,24 @@ impl<'a> MemoryPipeline<'a> {
             return Ok(None);
         }
         let embedding = self.embedder.embed(&content);
+        let kind = if level <= LEVEL_EXCHANGE {
+            Kind::Exchange
+        } else {
+            Kind::Summary
+        };
+        // Promotion for repeated/reinforced material: a summary of atoms that
+        // were used (or already important) is itself more important. Only the
+        // derived atom is touched - sources are never rewritten.
+        let avg_importance =
+            atoms.iter().map(|a| a.importance).sum::<f64>() / atoms.len() as f64;
+        let reinforcement: i64 = atoms.iter().map(|a| a.use_count).sum();
+        let importance = (kind.base_importance()
+            + 0.3 * avg_importance
+            + 0.02 * reinforcement.min(10) as f64)
+            .min(1.0);
         let outcome = self.store.insert_atom(
             &NewAtom {
-                kind: if level <= LEVEL_EXCHANGE {
-                    Kind::Exchange
-                } else {
-                    Kind::Summary
-                },
+                kind,
                 context,
                 sensitivity,
                 content,
@@ -122,7 +133,7 @@ impl<'a> MemoryPipeline<'a> {
                     "model": self.provider.model(),
                     "sources": ids,
                 })),
-                importance: None,
+                importance: Some(importance),
                 confidence: None,
                 sources: atoms.iter().map(|a| a.id).collect(),
             },
@@ -311,6 +322,34 @@ mod tests {
         assert_eq!(
             s.get_atom(a).unwrap().unwrap().content,
             "Саша сказал, что переезжает в Москву в марте"
+        );
+    }
+
+    #[test]
+    fn summary_importance_is_promoted_for_reinforced_sources() {
+        let provider = MockProvider::new("сводка");
+        let embedder = HashEmbedding::default();
+
+        let mut repeated = Store::open_in_memory().unwrap();
+        let id = write_raw(&mut repeated, "повторяемый факт");
+        write_raw(&mut repeated, "повторяемый факт"); // reinforces: use_count + 1
+        let a = MemoryPipeline::new(&mut repeated, &provider, &embedder)
+            .summarize(&[id], LEVEL_EXCHANGE)
+            .unwrap()
+            .unwrap();
+        let repeated_importance = repeated.get_atom(a.id).unwrap().unwrap().importance;
+
+        let mut once = Store::open_in_memory().unwrap();
+        let id = write_raw(&mut once, "одиночный факт");
+        let b = MemoryPipeline::new(&mut once, &provider, &embedder)
+            .summarize(&[id], LEVEL_EXCHANGE)
+            .unwrap()
+            .unwrap();
+        let once_importance = once.get_atom(b.id).unwrap().unwrap().importance;
+
+        assert!(
+            repeated_importance > once_importance,
+            "{repeated_importance} vs {once_importance}"
         );
     }
 

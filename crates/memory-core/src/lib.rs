@@ -21,4 +21,4 @@ pub mod tokens;
 
 pub use model::*;
 pub use recall::RecallEngine;
-pub use store::{Store, StoreError};
+pub use store::{Clock, ConsolidationRun, Store, StoreError};

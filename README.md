@@ -39,6 +39,12 @@ crates/
 - Дедуп при записи: одинаковый текст в одном контексте не дублируется,
   существующий атом усиливается (контент не переписывается).
 - Мультиуровневые атомы и связи `summarizes` между выжимкой и источниками.
+- Консолидация: детерминированное планирование групп (обмен / день-эпизод /
+  тема), выполнение через LLM-пайплайн, идемпотентность по набору источников,
+  бюджеты `--max-groups` / `--budget-tokens`, авто-режим (AFK) с настройками в
+  `meta` и журналом `consolidation_log`.
+- Инъектируемые часы (`Store::open_with_clock`): тесты путешествуют во времени
+  мгновенно; затухание — только ранжирование, пересчитывается при запросе.
 - LLM-пайплайн: `extract` (текст → атомы памяти через строгий JSON) и
   `summarize` (атомы → производная выжимка). Провайдер взаимозаменяем.
 - Лог recall и usage-лог (токены in/out по ролям) для инспектора.
@@ -70,8 +76,17 @@ astra-memory --db mem.db extract --file dialog.txt --context personal \
 astra-memory --db mem.db inspect --limit 20
 astra-memory --db mem.db stats
 astra-memory --db mem.db links --atom 1
+astra-memory --db mem.db explain 1
 astra-memory --db mem.db export backup.jsonl
 astra-memory --db mem.db plan
+
+# консолидация: план, запуск, авто-режим (AFK) и цикл для демона
+astra-memory --db mem.db consolidate --dry-run --gap 10m --level 1
+astra-memory --db mem.db consolidate --max-groups 5 --budget-tokens 4000
+astra-memory --db mem.db config set consolidate.enabled true
+astra-memory --db mem.db config set consolidate.max_groups 5
+astra-memory --db mem.db config get consolidate.max_groups
+astra-memory --db mem.db consolidate --auto --loop 300
 ```
 
 API-ключ передаётся только через env (`--api-key-env`, по умолчанию

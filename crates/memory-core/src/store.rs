@@ -18,11 +18,32 @@ pub enum StoreError {
 
 pub type Result<T> = std::result::Result<T, StoreError>;
 
+/// One row of the consolidation audit log.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ConsolidationRun {
+    pub id: i64,
+    pub ts: i64,
+    pub groups: i64,
+    pub created: i64,
+    pub skipped: i64,
+    pub tokens: i64,
+    pub status: String,
+}
+
 pub fn now_millis() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Injectable time source (epoch millis). Tests use a manually advanced clock
+/// so "what happens after a year" is instant, deterministic and inspectable.
+pub type Clock = std::sync::Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// The real wall clock, used when no clock is injected.
+pub fn system_clock() -> Clock {
+    std::sync::Arc::new(now_millis)
 }
 
 const SCHEMA: &str = r#"
@@ -116,10 +137,21 @@ CREATE TABLE IF NOT EXISTS usage_log (
   tokens_out INTEGER NOT NULL,
   purpose    TEXT
 );
+
+CREATE TABLE IF NOT EXISTS consolidation_log (
+  id      INTEGER PRIMARY KEY,
+  ts      INTEGER NOT NULL,
+  groups  INTEGER NOT NULL,
+  created INTEGER NOT NULL,
+  skipped INTEGER NOT NULL,
+  tokens  INTEGER NOT NULL,
+  status  TEXT NOT NULL
+);
 "#;
 
 pub struct Store {
     conn: Connection,
+    clock: Clock,
 }
 
 fn parse_err(idx: usize, value: &str) -> rusqlite::Error {
@@ -176,6 +208,18 @@ fn content_hash(text: &str) -> String {
     format!("{a:016x}{b:016x}")
 }
 
+/// Identity hash used for dedupe. Sensitivity is part of the identity:
+/// identical text must never merge across visibility scopes, otherwise a
+/// summary could end up linked to sources it is not allowed to represent.
+/// Normal-sensitivity atoms keep the legacy content-only hash.
+fn atom_hash(text: &str, sensitivity: Sensitivity) -> String {
+    if sensitivity == Sensitivity::Normal {
+        content_hash(text)
+    } else {
+        content_hash(&format!("{text}\u{1}{}", sensitivity.as_str()))
+    }
+}
+
 /// Numeric view of a JSON value: numbers and numeric strings.
 fn as_f64(v: &serde_json::Value) -> Option<f64> {
     match v {
@@ -196,20 +240,35 @@ fn fnv(bytes: &[u8], basis: u64, prime: u64) -> u64 {
 
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_clock(path, system_clock())
+    }
+
+    /// Open a file with an injected clock (tests, simulations, replay).
+    pub fn open_with_clock(path: impl AsRef<Path>, clock: Clock) -> Result<Self> {
         let conn = Connection::open(path)?;
-        Self::from_conn(conn)
+        Self::from_conn(conn, clock)
     }
 
     pub fn open_in_memory() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        Self::from_conn(conn)
+        Self::open_in_memory_with_clock(system_clock())
     }
 
-    fn from_conn(conn: Connection) -> Result<Self> {
+    /// In-memory store with an injected clock.
+    pub fn open_in_memory_with_clock(clock: Clock) -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::from_conn(conn, clock)
+    }
+
+    fn from_conn(conn: Connection, clock: Clock) -> Result<Self> {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
-        let mut store = Self { conn };
+        let mut store = Self { conn, clock };
         store.init()?;
         Ok(store)
+    }
+
+    /// Current time according to this store's clock.
+    pub fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     pub fn init(&mut self) -> Result<()> {
@@ -251,19 +310,65 @@ impl Store {
         Ok(false)
     }
 
-    /// Write one atom. Identical content in the same context is never
-    /// duplicated: the existing atom is reinforced instead (content untouched).
+    /// Bump usage counters for atoms actually delivered to the agent.
+    /// Ranking reads these; nothing is ever deleted because of them.
+    pub fn mark_used(&mut self, ids: &[i64]) -> Result<()> {
+        let now = self.now();
+        for id in ids {
+            self.conn.execute(
+                "UPDATE atoms SET use_count = use_count + 1, last_used_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Open one explicit transaction for bulk writes (imports).
+    pub fn begin_bulk(&self) -> Result<()> {
+        self.conn.execute_batch("BEGIN")?;
+        Ok(())
+    }
+
+    pub fn commit_bulk(&self) -> Result<()> {
+        self.conn.execute_batch("COMMIT")?;
+        Ok(())
+    }
+
+    pub fn rollback_bulk(&self) -> Result<()> {
+        self.conn.execute_batch("ROLLBACK")?;
+        Ok(())
+    }
+
+    /// Write one atom. Identical content in the same context *and sensitivity*
+    /// is never duplicated: the existing atom is reinforced instead (content
+    /// untouched).
     pub fn insert_atom(&mut self, new: &NewAtom, embedding: Option<&[f32]>) -> Result<InsertOutcome> {
-        let now = now_millis();
-        let hash = content_hash(&new.content);
+        let now = self.now();
+        let hash = atom_hash(&new.content, new.sensitivity);
+        let legacy = content_hash(&new.content);
         let existing: Option<i64> = self
             .conn
             .query_row(
-                "SELECT id FROM atoms WHERE content_hash = ?1 AND context = ?2",
-                params![hash, new.context],
+                "SELECT id FROM atoms WHERE content_hash = ?1 AND context = ?2 AND sensitivity = ?3",
+                params![hash, new.context, new.sensitivity.as_str()],
                 |r| r.get(0),
             )
             .optional()?;
+        // Rows written before sensitivity was part of the identity still
+        // dedupe correctly.
+        let existing = match existing {
+            Some(id) => Some(id),
+            None if hash != legacy => self
+                .conn
+                .query_row(
+                    "SELECT id FROM atoms
+                      WHERE content_hash = ?1 AND context = ?2 AND sensitivity = ?3",
+                    params![legacy, new.context, new.sensitivity.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            None => None,
+        };
 
         if let Some(id) = existing {
             self.conn.execute(
@@ -414,7 +519,7 @@ impl Store {
             "INSERT INTO recall_log(ts, query, policy, candidates, returned, tokens, latency_ms, returned_ids)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                now_millis(),
+                self.now(),
                 result.query,
                 serde_json::to_string(policy)?,
                 result.candidates as i64,
@@ -441,7 +546,7 @@ impl Store {
             "INSERT INTO usage_log(ts, role, provider, model, tokens_in, tokens_out, purpose)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                now_millis(),
+                self.now(),
                 role,
                 provider,
                 model,
@@ -451,6 +556,63 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    /// Read one key from the meta table (settings, schema version...).
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
+                r.get(0)
+            })
+            .optional()?)
+    }
+
+    /// Upsert one key in the meta table.
+    pub fn set_meta(&mut self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES(?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Append one consolidation run to the audit log.
+    pub fn log_consolidation(
+        &mut self,
+        groups: i64,
+        created: i64,
+        skipped: i64,
+        tokens: i64,
+        status: &str,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO consolidation_log(ts, groups, created, skipped, tokens, status)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![self.now(), groups, created, skipped, tokens, status],
+        )?;
+        Ok(())
+    }
+
+    /// Recent consolidation runs, newest first.
+    pub fn consolidation_runs(&self, limit: usize) -> Result<Vec<ConsolidationRun>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, ts, groups, created, skipped, tokens, status
+               FROM consolidation_log ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(ConsolidationRun {
+                id: r.get(0)?,
+                ts: r.get(1)?,
+                groups: r.get(2)?,
+                created: r.get(3)?,
+                skipped: r.get(4)?,
+                tokens: r.get(5)?,
+                status: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn add_episode(&mut self, session: Option<&str>, started_at: i64) -> Result<i64> {
@@ -694,6 +856,25 @@ mod tests {
         let stored = s.get_atom(a.id).unwrap().unwrap();
         assert_eq!(stored.use_count, 1);
         assert_eq!(stored.content, "user likes rust"); // content never rewritten
+    }
+
+    #[test]
+    fn same_text_different_sensitivity_is_a_separate_atom() {
+        let mut s = Store::open_in_memory().unwrap();
+        let mut normal = atom("same words");
+        normal.context = "personal".into();
+        let mut secret = atom("same words");
+        secret.context = "personal".into();
+        secret.sensitivity = Sensitivity::Secret;
+        let a = s.insert_atom(&normal, None).unwrap();
+        let b = s.insert_atom(&secret, None).unwrap();
+        assert_ne!(a.id, b.id);
+        assert!(!b.reinforced);
+        assert_eq!(s.stats().unwrap().atoms, 2);
+        assert_eq!(
+            s.get_atom(b.id).unwrap().unwrap().sensitivity,
+            Sensitivity::Secret
+        );
     }
 
     #[test]

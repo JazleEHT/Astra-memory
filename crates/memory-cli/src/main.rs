@@ -1,16 +1,17 @@
 use clap::{Args, Parser, Subcommand};
-use memory_core::consolidate;
+use memory_core::consolidate::{self, ConsolidateOptions};
 use memory_core::embed::{EmbeddingProvider, HashEmbedding};
 use memory_core::model::*;
 use memory_core::pipeline::MemoryPipeline;
 use memory_core::providers::{
     LlmProvider, MockProvider, OpenAiCompatProvider, OpenAiEmbedding,
 };
-use memory_core::store::{now_millis, Store};
+use memory_core::store::Store;
 use memory_core::timeutil;
 use memory_core::RecallEngine;
 use std::io::Read;
 use std::path::PathBuf;
+use std::time::Duration;
 
 #[derive(Parser)]
 #[command(name = "astra-memory", version, about = "Astra memory core CLI harness")]
@@ -204,6 +205,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Bulk-import atoms from JSONL (one NewAtom per line).
+    Import {
+        /// Input file; omit to read stdin.
+        file: Option<PathBuf>,
+        /// Skip embeddings (faster, BM25-only recall for these atoms).
+        #[arg(long)]
+        no_embed: bool,
+    },
     /// List stored atoms.
     Inspect {
         #[arg(long, default_value_t = 20)]
@@ -222,6 +231,43 @@ enum Cmd {
     },
     /// Show links for one atom.
     Links { atom: i64 },
+    /// Explain an atom: what it is, how and why it was derived, when.
+    Explain {
+        atom: i64,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Consolidate raw memories into derived atoms (LLM-backed).
+    Consolidate {
+        /// AFK mode: read limits from the meta table and log the run.
+        #[arg(long)]
+        auto: bool,
+        /// Plan and estimate only; never writes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Max time between atoms of one group (10m, 30s, 1h, 2d...).
+        #[arg(long, default_value = "10m")]
+        gap: String,
+        /// Stop after this many new summaries.
+        #[arg(long)]
+        max_groups: Option<usize>,
+        /// Stop when estimated prompt tokens exceed this.
+        #[arg(long)]
+        budget_tokens: Option<usize>,
+        /// Target level: 1 exchange, 2 episode, 3 topic.
+        #[arg(long, default_value_t = 1)]
+        level: u8,
+        /// Repeat every N seconds until interrupted (daemon/cron hook).
+        #[arg(long = "loop", value_name = "SECONDS")]
+        loop_secs: Option<u64>,
+        #[command(flatten)]
+        provider: ProviderOpts,
+    },
+    /// Read or write a setting in the meta table.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
     /// Dump all atoms as JSONL.
     Export { out: Option<PathBuf> },
     /// Propose safe L1 exchange groups (never writes anything).
@@ -275,6 +321,14 @@ enum ProfileCmd {
     },
 }
 
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print one meta-table value.
+    Get { key: String },
+    /// Set one meta-table value.
+    Set { key: String, value: String },
+}
+
 fn main() {
     if let Err(e) = run() {
         eprintln!("error: {e}");
@@ -309,7 +363,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let occurred_at = match occurred_at {
-                Some(s) => Some(timeutil::parse_point(&s, now_millis())?),
+                Some(s) => Some(timeutil::parse_point(&s, store.now())?),
                 None => None,
             };
             let embedding = provider.embedder().embed(&content);
@@ -350,7 +404,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let max_sensitivity =
                 Sensitivity::parse(&max_sensitivity).ok_or("unknown sensitivity")?;
-            let now = now_millis();
+            let now = store.now();
             let policy = RecallPolicy {
                 allowed_contexts: contexts,
                 max_sensitivity,
@@ -404,7 +458,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         } => {
             let max_sensitivity =
                 Sensitivity::parse(&max_sensitivity).ok_or("unknown sensitivity")?;
-            let now = now_millis();
+            let now = store.now();
             let policy = RecallPolicy {
                 allowed_contexts: contexts,
                 max_sensitivity,
@@ -623,6 +677,54 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
 
+        Cmd::Import { file, no_embed } => {
+            use std::io::BufRead;
+            let input: Box<dyn Read> = match file {
+                Some(path) => Box::new(std::fs::File::open(path)?),
+                None => Box::new(std::io::stdin()),
+            };
+            let reader = std::io::BufReader::new(input);
+            let embedder = HashEmbedding::new(512);
+            let mut inserted = 0usize;
+            let mut reinforced = 0usize;
+            let mut failed = 0usize;
+            store.begin_bulk()?;
+            for (i, line) in reader.lines().enumerate() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<NewAtom>(&line) {
+                    Ok(new) => {
+                        let embedding = if no_embed {
+                            None
+                        } else {
+                            Some(embedder.embed(&new.content))
+                        };
+                        match store.insert_atom(&new, embedding.as_deref()) {
+                            Ok(o) => {
+                                if o.reinforced {
+                                    reinforced += 1
+                                } else {
+                                    inserted += 1
+                                }
+                            }
+                            Err(e) => {
+                                failed += 1;
+                                eprintln!("line {}: {e}", i + 1);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        eprintln!("line {}: {e}", i + 1);
+                    }
+                }
+            }
+            store.commit_bulk()?;
+            println!("imported: {inserted} new, {reinforced} reinforced, {failed} failed");
+        }
+
         Cmd::Inspect {
             limit,
             offset,
@@ -697,6 +799,95 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             None => println!("no atom {atom}"),
         },
 
+        Cmd::Explain { atom, json } => match consolidate::explain(&store, atom)? {
+            Some(e) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&e)?);
+                } else {
+                    print_explanation(&e, 0);
+                }
+            }
+            None => println!("no atom {atom}"),
+        },
+
+        Cmd::Consolidate {
+            auto,
+            dry_run,
+            gap,
+            max_groups,
+            budget_tokens,
+            level,
+            loop_secs,
+            provider,
+        } => {
+            if !(1..=3).contains(&level) {
+                return Err("level must be 1, 2 or 3".into());
+            }
+            let gap_ms = timeutil::parse_duration_ms(&gap)?;
+            let llm = provider.provider("(mock) краткая сводка фрагмента")?;
+            let embedder = provider.embedder();
+            loop {
+                let report = if auto {
+                    let cfg = consolidate::auto_config(&store)?;
+                    println!(
+                        "auto: enabled={} max_groups={} budget_tokens={} min_gap={}ms",
+                        cfg.enabled, cfg.max_groups, cfg.budget_tokens, cfg.min_gap_ms
+                    );
+                    if dry_run {
+                        let opts = ConsolidateOptions {
+                            level,
+                            gap_ms: cfg.min_gap_ms,
+                            min_atoms: consolidate::DEFAULT_MIN_ATOMS,
+                            max_groups: Some(cfg.max_groups),
+                            budget_tokens: Some(cfg.budget_tokens),
+                        };
+                        consolidate::plan_report(&store, &opts)?
+                    } else {
+                        consolidate::auto_consolidate(
+                            &mut store,
+                            llm.as_ref(),
+                            embedder.as_ref(),
+                            level,
+                        )?
+                    }
+                } else {
+                    let opts = ConsolidateOptions {
+                        level,
+                        gap_ms,
+                        min_atoms: consolidate::DEFAULT_MIN_ATOMS,
+                        max_groups,
+                        budget_tokens,
+                    };
+                    if dry_run {
+                        consolidate::plan_report(&store, &opts)?
+                    } else {
+                        consolidate::consolidate(
+                            &mut store,
+                            llm.as_ref(),
+                            embedder.as_ref(),
+                            &opts,
+                        )?
+                    }
+                };
+                print_consolidation(&report, dry_run);
+                match loop_secs {
+                    Some(secs) => std::thread::sleep(Duration::from_secs(secs.max(1))),
+                    None => break,
+                }
+            }
+        }
+
+        Cmd::Config { action } => match action {
+            ConfigCmd::Get { key } => match store.get_meta(&key)? {
+                Some(value) => println!("{value}"),
+                None => return Err(format!("no config key '{key}'").into()),
+            },
+            ConfigCmd::Set { key, value } => {
+                store.set_meta(&key, &value)?;
+                println!("{key} = {value}");
+            }
+        },
+
         Cmd::Export { out } => {
             let jsonl = store.export_jsonl()?;
             match out {
@@ -712,9 +903,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let groups = consolidate::plan_exchange_groups(&store, gap_ms, min_atoms)?;
             for g in &groups {
                 println!(
-                    "group: {} atoms in '{}' ({}..{})",
+                    "group: {} atoms in '{}'/{} ({}..{})",
                     g.ids.len(),
                     g.context,
+                    g.sensitivity.as_str(),
                     g.started_at,
                     g.ended_at
                 );
@@ -724,4 +916,70 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+fn print_explanation(e: &consolidate::Explanation, depth: usize) {
+    let pad = "  ".repeat(depth);
+    let a = &e.atom;
+    println!(
+        "{pad}[{}] L{} {}/{} {}",
+        a.id,
+        a.level,
+        a.kind.as_str(),
+        a.context,
+        a.sensitivity.as_str()
+    );
+    println!("{pad}  what: {}", e.what);
+    let last_used = match e.when.last_used_at {
+        Some(t) => format!(" | last used {}", timeutil::format_point(t)),
+        None => String::new(),
+    };
+    println!(
+        "{pad}  when: occurred {} | created {} | updated {} | used {}x{}",
+        e.when.occurred_at_text,
+        e.when.created_at_text,
+        e.when.updated_at_text,
+        e.when.use_count,
+        last_used
+    );
+    println!("{pad}  how:  {}", e.how);
+    println!("{pad}  why:  {}", e.why);
+    println!("{pad}  tokens: ~{}", e.tokens);
+    println!("{pad}  content: {}", a.content);
+    for s in &e.sources {
+        print_explanation(s, depth + 1);
+    }
+}
+
+fn print_consolidation(r: &consolidate::ConsolidateReport, dry_run: bool) {
+    let verb = if dry_run { "would create" } else { "created" };
+    println!(
+        "consolidation L{}: planned {}, {verb} {}, duplicates {}, skipped {}, ~{} tokens, status {}",
+        r.level, r.planned, r.created, r.duplicates, r.skipped, r.tokens, r.status
+    );
+    for o in &r.outcomes {
+        let summary = match o.summary_id {
+            Some(id) => format!("-> #{id}"),
+            None => String::new(),
+        };
+        let ids = o
+            .ids
+            .iter()
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        println!(
+            "  [{}] {}/{} [{}] {} {}",
+            o.status,
+            o.context,
+            o.sensitivity.as_str(),
+            ids,
+            summary,
+            if o.tokens > 0 {
+                format!("~{} tok", o.tokens)
+            } else {
+                String::new()
+            }
+        );
+    }
 }

@@ -83,6 +83,35 @@ pub fn parse_point(s: &str, now_ms: i64) -> Result<i64, String> {
     Ok((days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60) * 1000)
 }
 
+/// Parse a duration into milliseconds: `30s`, `10m`, `2h`, `7d`, `2w`,
+/// or a bare integer (already milliseconds).
+pub fn parse_duration_ms(s: &str) -> Result<i64, String> {
+    let s = s.trim();
+    if s.is_empty() {
+        return Err("empty duration".into());
+    }
+    let (num, unit) = match s.chars().last() {
+        Some(c) if c.is_ascii_alphabetic() => (&s[..s.len() - c.len_utf8()], Some(c)),
+        _ => (s, None),
+    };
+    let n: i64 = num
+        .parse()
+        .map_err(|_| format!("bad duration: {s}"))?;
+    if n < 0 {
+        return Err(format!("duration must be non-negative: {s}"));
+    }
+    let mult = match unit {
+        None => 1,
+        Some('s') => 1_000,
+        Some('m') => 60_000,
+        Some('h') => 3_600_000,
+        Some('d') => 86_400_000,
+        Some('w') => 7 * 86_400_000,
+        Some(other) => return Err(format!("unknown duration unit '{other}' in {s}")),
+    };
+    Ok(n * mult)
+}
+
 /// Format epoch millis as `YYYY-MM-DD HH:MM` in UTC (compact, dependency-free).
 pub fn format_point(ms: i64) -> String {
     let total_seconds = ms.div_euclid(1000);
@@ -119,6 +148,16 @@ mod tests {
         let a = parse_point("2023-11-14", now).unwrap();
         let b = parse_point("2023-11-15", now).unwrap();
         assert_eq!(b - a, 86_400_000);
+    }
+
+    #[test]
+    fn parses_durations() {
+        assert_eq!(parse_duration_ms("10m").unwrap(), 600_000);
+        assert_eq!(parse_duration_ms("2h").unwrap(), 7_200_000);
+        assert_eq!(parse_duration_ms("7d").unwrap(), 7 * 86_400_000);
+        assert_eq!(parse_duration_ms("1500").unwrap(), 1500);
+        assert!(parse_duration_ms("10x").is_err());
+        assert!(parse_duration_ms("").is_err());
     }
 
     #[test]

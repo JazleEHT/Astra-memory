@@ -1,14 +1,22 @@
 use crate::embed::{cosine, EmbeddingProvider};
 use crate::model::*;
-use crate::store::{now_millis, Result, Store};
+use crate::store::{Result, Store};
 use crate::tokens::estimate_tokens;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 const POOL: usize = 50;
 const RRF_K: f64 = 60.0;
-/// Recency half-life in days for ranking.
+/// Recency e-fold in days for ranking.
 const RECENCY_DAYS: f64 = 45.0;
+
+/// Ranking-only freshness weight, recomputed at query time. It is never
+/// stored and never affects existence: old memories still exist and are
+/// still retrievable, they just rank lower.
+pub fn decay_factor(age_ms: i64) -> f64 {
+    let age_days = (age_ms.max(0) as f64) / 86_400_000.0;
+    (-age_days / RECENCY_DAYS).exp()
+}
 
 /// Hybrid retriever: BM25 + vector candidates, RRF merge, scope filter,
 /// importance/recency rerank, token-budgeted packing with summary coverage.
@@ -67,7 +75,7 @@ impl<'a> RecallEngine<'a> {
         ids.sort_unstable();
         ids.dedup();
         let atoms = self.store.atom_map(&ids)?;
-        let now = now_millis();
+        let now = self.store.now();
 
         let mut scored: Vec<RecallHit> = Vec::new();
         for id in ids {
@@ -89,8 +97,7 @@ impl<'a> RecallEngine<'a> {
             };
             let base =
                 rrf(bm25_rank.get(&id).copied()) + rrf(vector_rank.get(&id).copied());
-            let age_days = ((now - atom.updated_at).max(0) as f64) / 86_400_000.0;
-            let recency = (-age_days / RECENCY_DAYS).exp();
+            let recency = decay_factor(now - atom.updated_at);
             let usage = 1.0 + 0.1 * ((1 + atom.use_count) as f64).ln();
             let score = base * (0.5 + atom.importance) * recency * usage;
             scored.push(RecallHit {
@@ -142,6 +149,14 @@ impl<'a> RecallEngine<'a> {
             latency_ms: 0,
         };
         result.latency_ms = started.elapsed().as_millis() as u64;
+        // Usage feedback: only atoms actually delivered to the agent count.
+        let used: Vec<i64> = result
+            .hits
+            .iter()
+            .filter(|h| !h.covered)
+            .map(|h| h.atom.id)
+            .collect();
+        self.store.mark_used(&used)?;
         self.store.log_recall(&result, policy)?;
         Ok(result)
     }
