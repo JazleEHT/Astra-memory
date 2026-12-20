@@ -7,8 +7,8 @@
 //! Idempotent by construction: a group whose exact source set is already
 //! covered at the same level is skipped.
 //!
-//! Decay is *ranking only*: see [`crate::recall::decay_factor`]. Nothing here
-//! ever deletes or rewrites a memory.
+//! Nothing here ever deletes or rewrites a memory: consolidation only adds
+//! derived atoms and links.
 
 use crate::embed::EmbeddingProvider;
 use crate::model::*;
@@ -45,11 +45,8 @@ fn event_time(a: &Atom) -> i64 {
 }
 
 fn raw_atoms(store: &Store) -> Result<Vec<Atom>> {
-    let mut raw: Vec<Atom> = store
-        .list_atoms(10_000, 0)?
-        .into_iter()
-        .filter(|a| a.level == LEVEL_RAW)
-        .collect();
+    // The level filter runs in SQL; nothing is silently capped at 10k.
+    let mut raw = store.atoms_by_level(LEVEL_RAW)?;
     raw.sort_by_key(|a| (event_time(a), a.id));
     Ok(raw)
 }
@@ -324,12 +321,10 @@ fn group_tokens(store: &Store, ids: &[i64]) -> Result<usize> {
 /// Exact source sets already represented by derived atoms at `level`.
 fn covered_sets(store: &Store, level: u8) -> Result<HashSet<Vec<i64>>> {
     let mut set = HashSet::new();
-    for a in store.list_atoms(10_000, 0)? {
-        if a.level == level {
-            let sources = store.sources_of(a.id)?;
-            if !sources.is_empty() {
-                set.insert(group_key(&sources));
-            }
+    for a in store.atoms_by_level(level)? {
+        let sources = store.sources_of(a.id)?;
+        if !sources.is_empty() {
+            set.insert(group_key(&sources));
         }
     }
     Ok(set)
@@ -622,15 +617,9 @@ pub struct Coverage {
 
 pub fn coverage(store: &Store) -> Result<Coverage> {
     let stats = store.stats()?;
-    let mut summarized = 0i64;
-    for a in store.list_atoms(10_000, 0)? {
-        if a.level > 0 {
-            summarized += store.sources_of(a.id)?.len() as i64;
-        }
-    }
     Ok(Coverage {
         raw_atoms: stats.atoms - stats.derived,
-        summarized_sources: summarized,
+        summarized_sources: store.summarized_source_count()?,
         derived_atoms: stats.derived,
     })
 }
@@ -769,7 +758,7 @@ mod tests {
     use super::*;
     use crate::embed::HashEmbedding;
     use crate::providers::{ChatRequest, ChatResponse};
-    use crate::recall::{decay_factor, RecallEngine};
+    use crate::recall::RecallEngine;
     use crate::store::Clock;
     use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -919,9 +908,6 @@ mod tests {
             assert!(r.hits.iter().any(|h| h.atom.id == b));
         }
 
-        // Decay is ranking-only: old atoms score lower, but all still exist.
-        assert_eq!(decay_factor(0), 1.0);
-        assert!(decay_factor(10 * YEAR_MS) < 1e-20);
         assert_eq!(s.stats().unwrap().atoms, 4); // 3 raw + 1 derived
 
         // Explain shows what/how/why/when with recursive provenance.

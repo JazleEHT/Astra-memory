@@ -1,6 +1,6 @@
 /// Embedding providers are pluggable: a local model, an HTTP API, or the
 /// dependency-free hashing embedder below for offline use and tests.
-pub trait EmbeddingProvider {
+pub trait EmbeddingProvider: Send + Sync {
     fn dim(&self) -> usize;
     fn embed(&self, text: &str) -> Vec<f32>;
 }
@@ -79,14 +79,39 @@ fn l2_normalize(v: &mut [f32]) {
     }
 }
 
+/// Cosine similarity.
+///
+/// Four independent accumulators per term: a single chain cannot be
+/// reordered without fast-math, but lane-wise independent sums are exactly
+/// what SLP vectorisation (NEON) needs. The lanes are folded in a fixed
+/// order, so the result is deterministic for the same input.
 pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
     }
-    let mut dot = 0f32;
-    let mut na = 0f32;
-    let mut nb = 0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
+    let mut dot = [0f32; 4];
+    let mut na = [0f32; 4];
+    let mut nb = [0f32; 4];
+    let mut chunks_a = a.chunks_exact(4);
+    let mut chunks_b = b.chunks_exact(4);
+    for (x, y) in chunks_a.by_ref().zip(chunks_b.by_ref()) {
+        dot[0] += x[0] * y[0];
+        dot[1] += x[1] * y[1];
+        dot[2] += x[2] * y[2];
+        dot[3] += x[3] * y[3];
+        na[0] += x[0] * x[0];
+        na[1] += x[1] * x[1];
+        na[2] += x[2] * x[2];
+        na[3] += x[3] * x[3];
+        nb[0] += y[0] * y[0];
+        nb[1] += y[1] * y[1];
+        nb[2] += y[2] * y[2];
+        nb[3] += y[3] * y[3];
+    }
+    let mut dot = dot[0] + dot[1] + dot[2] + dot[3];
+    let mut na = na[0] + na[1] + na[2] + na[3];
+    let mut nb = nb[0] + nb[1] + nb[2] + nb[3];
+    for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
         dot += x * y;
         na += x * x;
         nb += y * y;

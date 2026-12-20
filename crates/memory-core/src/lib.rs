@@ -9,15 +9,25 @@
 //! - Providers are pluggable traits, so the expensive brain prompt never
 //!   leaks into cheap memory calls.
 
+pub mod config;
 pub mod consolidate;
+pub mod document;
 pub mod embed;
+#[cfg(feature = "epub")]
+pub mod epub;
+pub mod import;
+pub mod lang;
+#[cfg(feature = "media")]
+pub mod media;
 pub mod model;
+pub mod neuro;
 pub mod pipeline;
 pub mod providers;
 pub mod recall;
 pub mod store;
 pub mod timeutil;
 pub mod tokens;
+pub mod vector;
 pub mod voice;
 
 pub use model::*;

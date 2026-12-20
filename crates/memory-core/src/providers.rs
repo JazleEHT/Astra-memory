@@ -5,8 +5,10 @@
 //! vLLM, llama.cpp server, OpenAI, OpenRouter, and most cloud APIs.
 //! Local CLI tools can be wrapped later with a command provider.
 
+#[cfg(feature = "http")]
 use crate::embed::EmbeddingProvider;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "http")]
 use std::time::Duration;
 use thiserror::Error;
 
@@ -109,6 +111,7 @@ impl LlmProvider for MockProvider {
 /// OpenAI-compatible chat completions (`POST {base}/chat/completions`).
 /// Works for both local servers and cloud APIs; only `base_url`, `model`
 /// and an optional key differ.
+#[cfg(feature = "http")]
 pub struct OpenAiCompatProvider {
     agent: ureq::Agent,
     base_url: String,
@@ -117,6 +120,7 @@ pub struct OpenAiCompatProvider {
     name: String,
 }
 
+#[cfg(feature = "http")]
 impl OpenAiCompatProvider {
     pub fn new(
         base_url: impl Into<String>,
@@ -136,6 +140,7 @@ impl OpenAiCompatProvider {
     }
 }
 
+#[cfg(feature = "http")]
 impl LlmProvider for OpenAiCompatProvider {
     fn name(&self) -> &str {
         &self.name
@@ -176,6 +181,7 @@ impl LlmProvider for OpenAiCompatProvider {
 /// OpenAI-compatible embeddings (`POST {base}/embeddings`).
 /// Infallible by contract: on failure it warns and returns a zero vector,
 /// so recall still works through BM25.
+#[cfg(feature = "http")]
 pub struct OpenAiEmbedding {
     agent: ureq::Agent,
     base_url: String,
@@ -184,6 +190,7 @@ pub struct OpenAiEmbedding {
     dim: usize,
 }
 
+#[cfg(feature = "http")]
 impl OpenAiEmbedding {
     pub fn new(
         base_url: impl Into<String>,
@@ -203,6 +210,7 @@ impl OpenAiEmbedding {
     }
 }
 
+#[cfg(feature = "http")]
 impl EmbeddingProvider for OpenAiEmbedding {
     fn dim(&self) -> usize {
         self.dim
@@ -274,6 +282,7 @@ mod tests {
         assert!(r.tokens_out > 0);
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn openai_compat_request_shape() {
         // no network here: just make sure construction and naming are sane

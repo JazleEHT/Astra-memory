@@ -62,6 +62,52 @@ pub enum Kind {
     Exchange,
     /// L2+ summary of a larger chunk.
     Summary,
+    /// Lossless chunk of a static document (book, article, dump).
+    Document,
+    /// Text derived from a media file (caption, transcript); the original
+    /// bytes live in the media archive, the atom only points at them.
+    Media,
+    /// One tool invocation: what the agent called with which arguments.
+    ToolCall,
+    /// What the tool answered: output or error.
+    ToolResult,
+}
+
+/// Machine outcome of one tool call. The runtime decides, not the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    Ok,
+    Error,
+}
+
+impl ToolStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolStatus::Ok => "ok",
+            ToolStatus::Error => "error",
+        }
+    }
+}
+
+/// One aggregated user preference: the sum of all logged deltas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Preference {
+    pub subject: String,
+    pub domain: String,
+    pub choice: String,
+    pub weight: f64,
+}
+
+/// Aggregated reliability of one tool across stored calls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolStat {
+    pub tool: String,
+    pub ok: usize,
+    pub errors: usize,
+    pub top_error: Option<String>,
+    /// Every call atom behind these numbers (provenance for derived rules).
+    pub call_ids: Vec<i64>,
 }
 
 impl Kind {
@@ -76,6 +122,10 @@ impl Kind {
             Kind::Profile => "profile",
             Kind::Exchange => "exchange",
             Kind::Summary => "summary",
+            Kind::Document => "document",
+            Kind::Media => "media",
+            Kind::ToolCall => "tool_call",
+            Kind::ToolResult => "tool_result",
         }
     }
 
@@ -90,8 +140,28 @@ impl Kind {
             "profile" => Some(Kind::Profile),
             "exchange" => Some(Kind::Exchange),
             "summary" => Some(Kind::Summary),
+            "document" => Some(Kind::Document),
+            "media" => Some(Kind::Media),
+            "tool_call" => Some(Kind::ToolCall),
+            "tool_result" => Some(Kind::ToolResult),
             _ => None,
         }
+    }
+
+    /// Only living, user-facing claims are classified by novelty.
+    ///
+    /// Static documents never change and derived summaries carry no new
+    /// information, so measuring their novelty would be wasted work.
+    pub fn is_novelty_classified(self) -> bool {
+        !matches!(
+            self,
+            Kind::Document
+                | Kind::Media
+                | Kind::Summary
+                | Kind::Exchange
+                | Kind::ToolCall
+                | Kind::ToolResult
+        )
     }
 
     /// Base importance for a freshly written atom.
@@ -106,6 +176,10 @@ impl Kind {
             Kind::Event => 0.5,
             Kind::Exchange => 0.15,
             Kind::Summary => 0.4,
+            Kind::Document => 0.3,
+            Kind::Media => 0.3,
+            Kind::ToolCall => 0.2,
+            Kind::ToolResult => 0.2,
         }
     }
 }
@@ -204,6 +278,14 @@ pub struct Atom {
     pub meta: Option<serde_json::Value>,
     pub importance: f64,
     pub confidence: f64,
+    /// 1 − similarity to the closest neighbour at classification time.
+    /// Only meaningful for living, chat-like atoms; documents keep 0.5.
+    pub novelty: f64,
+    /// Detected language tag (`ru`, `en`, `zh`, ... or `und`).
+    pub lang: String,
+    /// Concept cluster shared by translations of the same information.
+    /// Linked, never merged: each atom keeps its own text and language.
+    pub concept_id: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
     pub last_used_at: Option<i64>,
@@ -270,6 +352,13 @@ pub struct RecallHit {
     /// Covered by an already-packed higher-level summary.
     #[serde(default)]
     pub covered: bool,
+    /// Set when the hit came from graph expansion, not direct search.
+    #[serde(default)]
+    pub graph_hop: Option<u8>,
+    /// Rank in the entity-mention candidate list, when the query named an
+    /// entity known to the graph.
+    #[serde(default)]
+    pub entity_rank: Option<usize>,
 }
 
 /// Full result of one recall call, including its own accounting.
@@ -284,6 +373,26 @@ pub struct RecallResult {
     pub budget: usize,
     pub candidates: usize,
     pub latency_ms: u64,
+    /// Top-1/top-2 margin of the vector candidates (1.0 without a choice).
+    /// Calibrated on the book corpus: ≥ 1.2 meant 100% chapter precision.
+    #[serde(default = "default_confidence")]
+    pub confidence: f64,
+}
+
+fn default_confidence() -> f64 {
+    1.0
+}
+
+/// What the librarian says to the clerk about one request. Never a hard
+/// filter: the clerk always keeps the original request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Brief {
+    /// Nothing confident enough to say: the clerk works from the request.
+    Silent,
+    /// Candidates but no clear winner: ask before acting.
+    Clarify { question: String, options: Vec<i64> },
+    /// Confident: the answer atoms plus everything that supports them.
+    Assert { answer: Vec<i64>, evidence: Vec<i64> },
 }
 
 /// Aggregate counters for the inspector.
@@ -328,4 +437,38 @@ pub struct LabelAggregate {
     pub label: String,
     pub total: f64,
     pub count: i64,
+}
+
+/// One shelf in the library catalog. `parent = None` is a top-level shelf.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Facet {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub name: String,
+    pub kind: String,
+}
+
+/// Outcome of one novelty-classification pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifyReport {
+    /// Living atoms that got a novelty score.
+    pub classified: usize,
+    /// New `same_as` edges (near-duplicates).
+    pub same_as: usize,
+    /// New `refines` edges (same thing, more detail).
+    pub refines: usize,
+    /// New `similar` edges.
+    pub similar: usize,
+}
+
+/// One node of the entity graph: a person, project, concept... with its
+/// aliases and how many stored atoms mention it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Entity {
+    pub id: i64,
+    pub entity_type: String,
+    pub name: String,
+    pub summary: Option<String>,
+    pub aliases: Vec<String>,
+    pub mentions: i64,
 }

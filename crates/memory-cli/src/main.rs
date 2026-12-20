@@ -1,6 +1,8 @@
 use clap::{Args, Parser, Subcommand};
+use memory_core::config::Config;
 use memory_core::consolidate::{self, ConsolidateOptions};
 use memory_core::embed::{EmbeddingProvider, HashEmbedding};
+use memory_core::epub::EpubImage;
 use memory_core::model::*;
 use memory_core::pipeline::MemoryPipeline;
 use memory_core::providers::{
@@ -19,6 +21,12 @@ struct Cli {
     /// SQLite memory file.
     #[arg(long, global = true, default_value = "astra-memory.db")]
     db: PathBuf,
+    /// Use the ANN vector index (needs a build with --features ann).
+    #[arg(long, global = true)]
+    ann: bool,
+    /// JSON config file (weights, thresholds, index).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -133,6 +141,24 @@ enum Cmd {
         /// Upper time bound.
         #[arg(long)]
         to: Option<String>,
+        #[arg(long, default_value_t = 400)]
+        budget: usize,
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+        /// Walk the memory graph after the direct search (0 = off).
+        #[arg(long, default_value_t = 1)]
+        graph_hops: u8,
+        /// Hops of associative activation from the direct candidates (0 = off).
+        #[arg(long, default_value_t = 0)]
+        assoc_hops: u8,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        provider: ProviderOpts,
+    },
+    /// Three-state librarian answer: silent, clarify or assert.
+    Brief {
+        query: String,
         #[arg(long, default_value_t = 400)]
         budget: usize,
         #[arg(long, default_value_t = 10)]
@@ -282,6 +308,161 @@ enum Cmd {
         #[arg(long, default_value_t = 2)]
         min_atoms: usize,
     },
+    /// Backfill similarity edges between embedded atoms (graph index).
+    /// Tool call journal: log calls, see reliability.
+    Tool {
+        #[command(subcommand)]
+        action: ToolCmd,
+    },
+    /// Sessions (episodes): open and close.
+    Session {
+        #[command(subcommand)]
+        action: SessionCmd,
+    },
+    /// Record one preference change (weight delta, append-only).
+    Prefer {
+        domain: String,
+        choice: String,
+        #[arg(default_value_t = 1.0)]
+        delta: f64,
+        #[arg(long, default_value = "user:self")]
+        subject: String,
+    },
+    /// Aggregated preference weights for one subject.
+    Prefers {
+        #[arg(long, default_value = "user:self")]
+        subject: String,
+    },
+    /// Library catalog: shelves, keywords, assignments.
+    Facet {
+        #[command(subcommand)]
+        action: FacetCmd,
+    },
+    /// Cluster atoms that carry the same information across languages.
+    Concepts {
+        #[arg(long, default_value_t = 0.90)]
+        threshold: f32,
+    },
+    /// Build the associative graph: co-occurrence and follow transitions.
+    Associate {
+        /// How many following atoms each atom links to (default from config).
+        #[arg(long)]
+        window: Option<usize>,
+    },
+    /// Classify living atoms by novelty and link near-duplicates.
+    Classify {
+        /// All thresholds default from the config file.
+        #[arg(long)]
+        k: Option<usize>,
+        #[arg(long)]
+        similar: Option<f32>,
+        #[arg(long)]
+        refines: Option<f32>,
+        #[arg(long)]
+        same_as: Option<f32>,
+    },
+    /// Entity graph: canonical nodes, aliases, mentions.
+    Entity {
+        #[command(subcommand)]
+        action: EntityCmd,
+    },
+    /// Ingest a document (EPUB or plain text) as lossless chunk atoms.
+    Ingest {
+        file: PathBuf,
+        /// Stable document id; defaults to the file stem.
+        #[arg(long)]
+        doc_id: Option<String>,
+        #[arg(long, default_value = "books")]
+        context: String,
+        #[arg(long, default_value = "normal")]
+        sensitivity: String,
+        /// Max tokens per chunk.
+        #[arg(long, default_value_t = 400)]
+        max_tokens: usize,
+        /// Archive original media bytes here (overrides `media.archive`).
+        #[arg(long)]
+        media_dir: Option<PathBuf>,
+        #[command(flatten)]
+        provider: ProviderOpts,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolCmd {
+    /// Log one call and its result as a linked pair.
+    Log {
+        tool: String,
+        /// Arguments as JSON.
+        #[arg(default_value = "{}")]
+        args: String,
+        /// Successful output.
+        #[arg(long, conflicts_with = "error")]
+        result: Option<String>,
+        /// Error text: the call failed.
+        #[arg(long)]
+        error: Option<String>,
+        /// Attach to this session (episode id).
+        #[arg(long)]
+        session: Option<i64>,
+        #[arg(long, default_value = "personal")]
+        context: String,
+    },
+    /// Reliability per tool.
+    Stats,
+    /// Write tool reliability into derived knowledge atoms.
+    Consolidate {
+        #[arg(long, default_value = "tools")]
+        context: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Open a session.
+    Start { channel: String },
+    /// Close a session.
+    End { id: i64 },
+}
+
+#[derive(Subcommand)]
+enum FacetCmd {
+    /// All shelves.
+    List,
+    /// Create a shelf (idempotent) with optional keywords.
+    Add {
+        name: String,
+        #[arg(long)]
+        parent: Option<i64>,
+        #[arg(long, default_value = "topic")]
+        kind: String,
+        #[arg(long, value_delimiter = ',')]
+        terms: Vec<String>,
+    },
+    /// Add one keyword to a shelf.
+    Term { facet: i64, term: String },
+    /// Rebuild atom→shelf assignments from sources and keywords.
+    Build,
+    /// Shelves of one atom.
+    Show { atom: i64 },
+}
+
+#[derive(Subcommand)]
+enum EntityCmd {
+    /// Create an entity, register aliases, reindex mentions.
+    Add {
+        name: String,
+        #[arg(long = "type", default_value = "thing")]
+        entity_type: String,
+        /// Extra surface forms, comma-separated (Иван,Ваня,vanya).
+        #[arg(long, value_delimiter = ',')]
+        aliases: Vec<String>,
+    },
+    /// All entities with mention counts.
+    List,
+    /// One entity: aliases and the atoms that mention it.
+    Show { id: i64 },
+    /// Rebuild the mention index from stored atoms.
+    Reindex,
 }
 
 #[derive(Subcommand)]
@@ -380,7 +561,32 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    let mut store = Store::open(&cli.db)?;
+    let config = match &cli.config {
+        Some(path) => Config::load(path)?,
+        None => Config::default(),
+    };
+    #[cfg(feature = "ann")]
+    let mut store = if cli.ann {
+        // Explicit flag: ANN even on a small collection.
+        Store::open_with_ann(&cli.db, config.vector.ef, config.vector.rerank_oversample)?
+    } else if config.vector.ann {
+        // Config asks for ANN, but only past the measured crossover.
+        Store::open_auto(
+            &cli.db,
+            config.vector.ef,
+            config.vector.rerank_oversample,
+            config.vector.ann_min_atoms,
+        )?
+    } else {
+        Store::open(&cli.db)?
+    };
+    #[cfg(not(feature = "ann"))]
+    let mut store = {
+        if cli.ann || config.vector.ann {
+            return Err("ANN requires building astra-memory with --features ann".into());
+        }
+        Store::open(&cli.db)?
+    };
 
     match cli.cmd {
         Cmd::Init => println!("ok: {}", cli.db.display()),
@@ -425,7 +631,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     sources: from_atom,
                 },
                 Some(embedding.as_slice()),
-            )?;            println!(
+            )?;
+            if !outcome.reinforced {
+                store.link_similar(outcome.id, 3, 0.75)?;
+            }
+            println!(
                 "id {} ({})",
                 outcome.id,
                 if outcome.reinforced { "reinforced" } else { "new" }
@@ -441,6 +651,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             to,
             budget,
             limit,
+            graph_hops,
+            assoc_hops,
             json,
             provider,
         } => {
@@ -455,8 +667,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 to: to.map(|s| timeutil::parse_point(&s, now)).transpose()?,
             };
             let embedder = provider.embedder();
-            let result =
-                RecallEngine::new(&mut store, embedder.as_ref()).recall(&query, &policy, budget, limit)?;
+            let opts = memory_core::recall::RecallOptions {
+                graph_hops,
+                assoc_hops,
+                ..config.recall
+            };
+            let result = RecallEngine::new(&mut store, embedder.as_ref()).recall_with(
+                &query,
+                &policy,
+                budget,
+                limit,
+                opts,
+            )?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&result)?);
             } else {
@@ -473,7 +695,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 for h in &result.hits {                    let a = &h.atom;
                     println!(
-                        "\n[{}] L{} {}/{} {} score={:.3} tokens={}{}",
+                        "\n[{}] L{} {}/{} {} score={:.3} tokens={}{}{}",
                         a.id,
                         a.level,
                         a.kind.as_str(),
@@ -481,10 +703,398 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         a.sensitivity.as_str(),
                         h.score,
                         h.tokens,
-                        if h.covered { " (covered)" } else { "" }
+                        if h.covered { " (covered)" } else { "" },
+                        match h.graph_hop {
+                            Some(n) => format!(" graph=+{n}"),
+                            None => String::new(),
+                        }
                     );
                     println!("   {}", a.content);
                 }
+            }
+        }
+
+        Cmd::Brief {
+            query,
+            budget,
+            limit,
+            json,
+            provider,
+        } => {
+            let embedder = provider.embedder();
+            let brief = RecallEngine::new(&mut store, embedder.as_ref()).brief_with(
+                &query,
+                &RecallPolicy::everything(),
+                budget,
+                limit,
+                config.recall,
+                &config.brief,
+            )?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&brief)?);
+            } else {
+                match &brief {
+                    Brief::Silent => println!("silent: nothing confident enough"),
+                    Brief::Clarify { question, options } => {
+                        println!("clarify: {question}\n  options: {options:?}")
+                    }
+                    Brief::Assert { answer, evidence } => {
+                        println!("assert: {answer:?}\n  evidence: {evidence:?}")
+                    }
+                }
+            }
+        }
+
+        Cmd::Session { action } => match action {
+            SessionCmd::Start { channel } => {
+                let now = store.now();
+                let id = store.add_episode(Some(&channel), now)?;
+                println!("session {id}");
+            }
+            SessionCmd::End { id } => {
+                store.end_episode(id)?;
+                println!("session {id} closed");
+            }
+        },
+
+        Cmd::Prefer {
+            domain,
+            choice,
+            delta,
+            subject,
+        } => {
+            let id = store.log_preference(&subject, &domain, &choice, delta)?;
+            println!("preference event {id}");
+        }
+
+        Cmd::Prefers { subject } => {
+            for preference in store.preferences(&subject)? {
+                println!(
+                    "{:<10} {:<24} weight={:+.2}",
+                    preference.domain, preference.choice, preference.weight
+                );
+            }
+        }
+
+        Cmd::Tool { action } => match action {
+            ToolCmd::Log {
+                tool,
+                args,
+                result,
+                error,
+                session,
+                context,
+            } => {
+                let args: serde_json::Value = serde_json::from_str(&args)?;
+                let (status, output) = match (result, error) {
+                    (Some(output), None) => (ToolStatus::Ok, output),
+                    (None, Some(error)) => (ToolStatus::Error, error),
+                    _ => return Err("exactly one of --result or --error is required".into()),
+                };
+                let (call, response) =
+                    store.log_tool_call(session, &context, &tool, &args, status, &output)?;
+                println!("call {call} result {response}");
+            }
+            ToolCmd::Stats => {
+                for stat in store.tool_stats()? {
+                    println!(
+                        "{:<24} ok={:<4} errors={:<4} top_error={:?}",
+                        stat.tool, stat.ok, stat.errors, stat.top_error
+                    );
+                }
+            }
+            ToolCmd::Consolidate { context } => {
+                println!("written: {}", store.consolidate_tools(&context)?);
+            }
+        },
+
+        Cmd::Facet { action } => match action {
+            FacetCmd::List => {
+                for facet in store.list_facets()? {
+                    println!(
+                        "[{}] {:<12} {} (parent {:?})",
+                        facet.id, facet.kind, facet.name, facet.parent
+                    );
+                }
+            }
+            FacetCmd::Add {
+                name,
+                parent,
+                kind,
+                terms,
+            } => {
+                let id = store.upsert_facet(parent, &name, &kind)?;
+                for term in &terms {
+                    store.add_facet_term(id, term)?;
+                }
+                println!("facet {id} ({name}) with {} terms", terms.len());
+            }
+            FacetCmd::Term { facet, term } => {
+                store.add_facet_term(facet, &term)?;
+                println!("term added");
+            }
+            FacetCmd::Build => println!("assignments: {}", store.rebuild_facets()?),
+            FacetCmd::Show { atom } => {
+                for facet in store.facets_of(atom)? {
+                    println!("{:<12} {}", facet.kind, facet.name);
+                }
+            }
+        },
+
+        Cmd::Concepts { threshold } => {
+            let concepts = store.cluster_concepts(threshold)?;
+            println!("concepts: {concepts}");
+        }
+
+        Cmd::Associate { window } => {
+            let edges = store.build_assoc(window.unwrap_or(config.assoc.window))?;
+            println!("assoc edges: {edges}");
+        }
+
+        Cmd::Classify {
+            k,
+            similar,
+            refines,
+            same_as,
+        } => {
+            let report = store.classify(
+                k.unwrap_or(config.classify.k),
+                similar.unwrap_or(config.classify.similar),
+                refines.unwrap_or(config.classify.refines),
+                same_as.unwrap_or(config.classify.same_as),
+            )?;
+            println!(
+                "classified {} atoms: same_as {}, refines {}, similar {}",
+                report.classified, report.same_as, report.refines, report.similar
+            );
+        }
+
+        Cmd::Entity { action } => match action {
+            EntityCmd::Add {
+                name,
+                entity_type,
+                aliases,
+            } => {
+                let id = store.upsert_entity(&entity_type, &name)?;
+                for a in &aliases {
+                    store.add_alias(id, a)?;
+                }
+                let mentions = store.reindex_mentions()?;
+                println!("entity {id} ({entity_type}), mentions indexed: {mentions}");
+            }
+            EntityCmd::List => {
+                for e in store.list_entities()? {
+                    println!(
+                        "[{}] {:<8} {:<20} mentions={} aliases={:?}",
+                        e.id, e.entity_type, e.name, e.mentions, e.aliases
+                    );
+                }
+            }
+            EntityCmd::Show { id } => {
+                let entity = store.list_entities()?.into_iter().find(|e| e.id == id);
+                match entity {
+                    Some(e) => {
+                        println!("[{}] {} {}", e.id, e.entity_type, e.name);
+                        println!("  aliases:  {:?}", e.aliases);
+                        println!("  mentions: {}", e.mentions);
+                        for atom_id in store.atoms_for_entities(&[id], 50)? {
+                            if let Some(a) = store.get_atom(atom_id)? {
+                                println!("  - [{}] {}", a.id, a.content);
+                            }
+                        }
+                    }
+                    None => println!("no entity {id}"),
+                }
+            }
+            EntityCmd::Reindex => {
+                println!("mentions indexed: {}", store.reindex_mentions()?)
+            }
+        },
+
+        Cmd::Ingest {
+            file,
+            doc_id,
+            context,
+            sensitivity,
+            max_tokens,
+            media_dir,
+            provider,
+        } => {
+            let sensitivity = Sensitivity::parse(&sensitivity).ok_or("unknown sensitivity")?;
+            let bytes = std::fs::read(&file)?;
+            // Binary media never goes through the text pipeline: archive the
+            // bytes, keep a pointer atom, and read tags/probe when present.
+            // The extension is only a hint; magic bytes decide when it lies.
+            let extension = file.extension().and_then(|e| e.to_str()).unwrap_or("");
+            let detected = memory_core::media::media_mime(extension)
+                .or_else(|| memory_core::media::sniff_mime(&bytes));
+            if let Some(mime) = detected {
+                let Some(root) = media_dir.or_else(|| config.media.archive.clone()) else {
+                    return Err(
+                        "media file needs --media-dir or media.archive in config".into()
+                    );
+                };
+                let info = if mime.starts_with("audio/") || mime.starts_with("video/") {
+                    memory_core::media::probe::probe(&file)?
+                } else {
+                    None
+                };
+                let archive = memory_core::media::MediaArchive::new(root);
+                let saved = archive.put(&bytes, mime)?;
+                let tags = memory_core::media::music_tags(&bytes);
+                let caption = tags
+                    .as_ref()
+                    .and_then(|tags| tags.caption())
+                    .unwrap_or_else(|| {
+                        file.file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("media")
+                            .to_string()
+                    });
+                let outcome = store.insert_atom(
+                    &NewAtom {
+                        kind: Kind::Media,
+                        context: context.clone(),
+                        sensitivity,
+                        content: caption,
+                        level: 0,
+                        occurred_at: None,
+                        subject: None,
+                        source: Some(format!("media:{}", saved.sha256)),
+                        meta: Some(serde_json::json!({
+                            "media": {
+                                "sha256": saved.sha256,
+                                "mime": saved.mime,
+                                "bytes": saved.bytes,
+                                "path": saved.path,
+                            },
+                            "tags": tags,
+                            "probe": info,
+                        })),
+                        importance: None,
+                        confidence: None,
+                        sources: vec![],
+                    },
+                    None,
+                )?;
+                println!(
+                    "media {mime}: atom {}, {} bytes at {}",
+                    outcome.id,
+                    saved.bytes,
+                    saved.path.display()
+                );
+                return Ok(());
+            }
+            let doc_id = doc_id.unwrap_or_else(|| {
+                file.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("doc")
+                    .to_string()
+            });
+            let is_epub = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("epub"))
+                .unwrap_or(false);
+            let (chapters, images): (Vec<(String, String)>, Vec<(String, EpubImage)>) = if is_epub
+            {
+                let book = memory_core::epub::read_epub(&bytes)?;
+                if let Some(t) = &book.title {
+                    println!("title: {t}");
+                }
+                if let Some(a) = &book.author {
+                    println!("author: {a}");
+                }
+                if !book.missing.is_empty() {
+                    eprintln!(
+                        "warning: {} spine entries missing from the archive: {:?}",
+                        book.missing.len(),
+                        book.missing
+                    );
+                }
+                let mut chapters = Vec::new();
+                let mut images = Vec::new();
+                for (i, chapter) in book.chapters.into_iter().enumerate() {
+                    let label = format!("{}:{}", i + 1, chapter.href);
+                    for image in chapter.images {
+                        images.push((label.clone(), image));
+                    }
+                    chapters.push((label, chapter.text));
+                }
+                (chapters, images)
+            } else {
+                (
+                    vec![("1".into(), String::from_utf8_lossy(&bytes).into_owned())],
+                    Vec::new(),
+                )
+            };
+            let embedder = provider.embedder();
+            let report = store.import_document(
+                &doc_id,
+                &chapters,
+                &context,
+                sensitivity,
+                max_tokens,
+                embedder.as_ref(),
+            )?;
+            let chars: usize = chapters.iter().map(|(_, text)| text.chars().count()).sum();
+            println!(
+                "doc {doc_id}: {} chunks, {} sentences, {} chapter inventories, \
+                 {} book inventory, {} reinforced, {chars} chars, {} chapters",
+                report.chunks,
+                report.sentences,
+                report.chapters,
+                report.books,
+                report.reinforced,
+                chapters.len()
+            );
+
+            // Original media bytes go to the content-addressed archive; the
+            // atom keeps a pointer and is linked to its chapter inventory.
+            if let Some(root) = media_dir.or_else(|| config.media.archive.clone()) {
+                let archive = memory_core::media::MediaArchive::new(root);
+                let mut stored = 0usize;
+                for (chapter, image) in images {
+                    let saved = archive.put(&image.bytes, &image.mime)?;
+                    let atom_id = store
+                        .insert_atom(
+                            &NewAtom {
+                                kind: Kind::Media,
+                                context: context.clone(),
+                                sensitivity,
+                                content: format!("image: {}", image.href),
+                                level: 0,
+                                occurred_at: None,
+                                subject: None,
+                                source: Some(format!("doc:{doc_id}:{chapter}:img:{}", image.href)),
+                                meta: Some(serde_json::json!({
+                                    "doc": doc_id,
+                                    "chapter": chapter,
+                                    "media": {
+                                        "sha256": saved.sha256,
+                                        "mime": saved.mime,
+                                        "bytes": saved.bytes,
+                                        "path": saved.path,
+                                    },
+                                })),
+                                importance: None,
+                                confidence: None,
+                                sources: vec![],
+                            },
+                            None,
+                        )?
+                        .id;
+                    if let Some(inventory) =
+                        store.atom_by_source(&format!("doc:{doc_id}:{chapter}:inv"))?
+                    {
+                        store.link(atom_id, inventory, "depicts")?;
+                    }
+                    stored += 1;
+                }
+                println!(
+                    "media: {stored} images archived under {}",
+                    archive.root().display()
+                );
             }
         }
 
@@ -863,8 +1473,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     a.sensitivity.as_str(),
                     a.content
                 );
-                println!("  sources (summarizes): {:?}", store.sources_of(a.id)?);
-                println!("  derived into:        {:?}", store.parents_of(a.id)?);
+                println!("  links:");
+                for (other, relation) in store.neighbors(a.id)? {
+                    println!("    {relation:<12} {other}");
+                }
             }
             None => println!("no atom {atom}"),
         },

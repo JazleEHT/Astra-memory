@@ -1,0 +1,4 @@
+# Device builds: BFD ld gets OOM-killed while linking the MCP server on the
+# phone (low free RAM). gold uses far less memory and is installed here.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=gold"]

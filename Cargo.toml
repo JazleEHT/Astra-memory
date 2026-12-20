@@ -1,5 +1,10 @@
 [workspace]
-members = ["crates/memory-core", "crates/memory-cli"]
+members = [
+    "crates/memory-core",
+    "crates/memory-cli",
+    "crates/memory-mcp",
+    "crates/memory-bench",
+]
 resolver = "2"
 
 [workspace.package]

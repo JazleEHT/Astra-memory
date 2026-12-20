@@ -50,16 +50,15 @@ impl<'a> MemoryPipeline<'a> {
 
     /// Summarize atoms `ids` into one derived atom at `level`.
     pub fn summarize(&mut self, ids: &[i64], level: u8) -> Result<Option<InsertOutcome>> {
-        let mut atoms = Vec::new();
-        for id in ids {
-            if let Some(a) = self.store.get_atom(*id)? {
-                atoms.push(a);
-            }
-        }
+        // One IN query, then the requested order is restored.
+        let map = self.store.atom_map(ids)?;
+        let atoms: Vec<Atom> = ids.iter().filter_map(|id| map.get(id).cloned()).collect();
         if atoms.is_empty() {
             return Ok(None);
         }
-        let context = most_common(&atoms, |a| a.context.clone()).unwrap_or("default".into());
+        let context = most_common(&atoms, |a| a.context.as_str())
+            .unwrap_or("default")
+            .to_string();
         let sensitivity = atoms
             .iter()
             .map(|a| a.sensitivity)
@@ -252,12 +251,16 @@ fn render_excerpt(atoms: &[Atom]) -> String {
     out
 }
 
-fn most_common(atoms: &[Atom], key: impl Fn(&Atom) -> String) -> Option<String> {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+/// Most frequent value of `key`; ties break alphabetically so the choice is
+/// deterministic (HashMap order is not).
+fn most_common<'a>(atoms: &'a [Atom], key: impl Fn(&'a Atom) -> &'a str) -> Option<&'a str> {
+    let mut counts: std::collections::HashMap<&'a str, usize> = std::collections::HashMap::new();
     for a in atoms {
         *counts.entry(key(a)).or_default() += 1;
     }
-    counts.into_iter().max_by_key(|(_, n)| *n).map(|(k, _)| k)
+    let mut entries: Vec<(&str, usize)> = counts.into_iter().collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    entries.first().map(|(k, _)| *k)
 }
 
 /// Tolerates models wrapping JSON in prose or code fences.
